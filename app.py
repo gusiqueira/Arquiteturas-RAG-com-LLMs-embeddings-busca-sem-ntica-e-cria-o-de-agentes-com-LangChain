@@ -1,25 +1,25 @@
+import json
 import os
 import time
 from pathlib import Path
 from typing import Any, List, Optional
 
+import numpy as np
 import streamlit as st
 from dotenv import load_dotenv
 from google import genai
 from google.genai import errors as genai_errors
 from langchain.chains import RetrievalQA
 from langchain.prompts import PromptTemplate
-from langchain_community.document_loaders import PyPDFLoader
-from langchain_community.vectorstores import Chroma
-from langchain_core.embeddings import Embeddings
+from langchain_core.callbacks import CallbackManagerForRetrieverRun
+from langchain_core.documents import Document
 from langchain_core.language_models.llms import LLM
-from langchain_text_splitters import RecursiveCharacterTextSplitter
+from langchain_core.retrievers import BaseRetriever
 
 load_dotenv(override=True)
 
 BASE_DIR = Path(__file__).resolve().parent
-PDF_PATH = BASE_DIR / "fontes-de-dados" / "regra-do-jogo-de-" / "Regras_do_Jogo_2023_24.pdf"
-CHROMA_DIR = BASE_DIR / "notebook" / "chroma_regras_futebol"
+INDEX_PATH = BASE_DIR / "data" / "regras_embeddings.npz"
 
 EMBEDDING_MODEL = "gemini-embedding-001"
 LLM_MODEL = "gemini-3.5-flash-lite"
@@ -40,37 +40,50 @@ def make_genai_client(api_key: str) -> genai.Client:
     return genai.Client(vertexai=is_vertex, api_key=api_key)
 
 
-class GeminiEmbeddings(Embeddings):
-    def __init__(self, api_key: str, model: str = EMBEDDING_MODEL, batch_size: int = 50, delay: float = 2.0):
-        self.client = make_genai_client(api_key)
-        self.model = model
-        self.batch_size = batch_size
-        self.delay = delay
+def embed_query_with_retry(api_key: str, text: str, model: str = EMBEDDING_MODEL, max_retries: int = 3) -> np.ndarray:
+    client = make_genai_client(api_key)
+    for attempt in range(max_retries):
+        try:
+            res = client.models.embed_content(model=model, contents=text)
+            vec = np.array(res.embeddings[0].values, dtype=np.float32)
+            norm = np.linalg.norm(vec)
+            return vec / max(norm, 1e-12)
+        except genai_errors.ClientError as e:
+            if e.code == 429 and attempt < max_retries - 1:
+                time.sleep(10)
+            else:
+                raise
 
-    def _embed_with_retry(self, contents, max_retries: int = 5):
-        for attempt in range(max_retries):
-            try:
-                return self.client.models.embed_content(model=self.model, contents=contents)
-            except genai_errors.ClientError as e:
-                if e.code == 429 and attempt < max_retries - 1:
-                    time.sleep(60)
-                else:
-                    raise
 
-    def embed_documents(self, texts: List[str]) -> List[List[float]]:
-        vectors: List[List[float]] = []
-        total_batches = (len(texts) + self.batch_size - 1) // self.batch_size
-        for idx, i in enumerate(range(0, len(texts), self.batch_size), start=1):
-            batch = texts[i : i + self.batch_size]
-            res = self._embed_with_retry(batch)
-            vectors.extend([e.values for e in res.embeddings])
-            if idx < total_batches:
-                time.sleep(self.delay)
-        return vectors
+@st.cache_resource(show_spinner="Carregando base vetorial das Regras do Futebol...")
+def load_index():
+    data = np.load(INDEX_PATH, allow_pickle=False)
+    embeddings = data["embeddings"].astype(np.float32)
+    documents = json.loads(str(data["documents"]))
+    metadatas = json.loads(str(data["metadatas"]))
+    return embeddings, documents, metadatas
 
-    def embed_query(self, text: str) -> List[float]:
-        res = self._embed_with_retry(text)
-        return res.embeddings[0].values
+
+class NumpyCosineRetriever(BaseRetriever):
+    embeddings: Any
+    documents: List[str]
+    metadatas: List[dict]
+    api_key: str
+    k: int = 3
+
+    class Config:
+        arbitrary_types_allowed = True
+
+    def _get_relevant_documents(
+        self, query: str, *, run_manager: CallbackManagerForRetrieverRun
+    ) -> List[Document]:
+        q_vec = embed_query_with_retry(self.api_key, query)
+        scores = self.embeddings @ q_vec
+        top_idx = np.argsort(scores)[::-1][: self.k]
+        return [
+            Document(page_content=self.documents[i], metadata=self.metadatas[i])
+            for i in top_idx
+        ]
 
 
 class GeminiLLM(LLM):
@@ -105,33 +118,13 @@ RAG_PROMPT = PromptTemplate(
 )
 
 
-@st.cache_resource(show_spinner="Carregando base vetorial das Regras do Futebol...")
-def load_vectorstore(api_key: str) -> Chroma:
-    embeddings = GeminiEmbeddings(api_key=api_key)
-
-    if (CHROMA_DIR / "chroma.sqlite3").exists():
-        return Chroma(
-            persist_directory=str(CHROMA_DIR),
-            embedding_function=embeddings,
-        )
-
-    loader = PyPDFLoader(str(PDF_PATH))
-    documents = loader.load()
-    text_splitter = RecursiveCharacterTextSplitter(chunk_size=500, chunk_overlap=100)
-    chunks = text_splitter.split_documents(documents)
-
-    CHROMA_DIR.mkdir(parents=True, exist_ok=True)
-    return Chroma.from_documents(
-        documents=chunks,
-        embedding=embeddings,
-        persist_directory=str(CHROMA_DIR),
-    )
-
-
-def build_qa_chain(vectorstore: Chroma, api_key: str, k: int) -> RetrievalQA:
-    retriever = vectorstore.as_retriever(
-        search_type="similarity",
-        search_kwargs={"k": k},
+def build_qa_chain(embeddings, documents, metadatas, api_key: str, k: int) -> RetrievalQA:
+    retriever = NumpyCosineRetriever(
+        embeddings=embeddings,
+        documents=documents,
+        metadatas=metadatas,
+        api_key=api_key,
+        k=k,
     )
     llm = GeminiLLM(model=LLM_MODEL, api_key=api_key, temperature=0.0)
     return RetrievalQA.from_chain_type(
@@ -151,7 +144,9 @@ def main():
     )
 
     st.title("⚽ Agente Explicador de Regras de Futebol")
-    st.caption("RAG com LangChain, ChromaDB e Gemini sobre o livro oficial *Regras do Jogo 2023/24*.")
+    st.caption("RAG com LangChain e Gemini sobre o livro oficial *Regras do Jogo 2023/24*.")
+
+    embeddings, documents, metadatas = load_index()
 
     with st.sidebar:
         st.header("Configurações")
@@ -178,14 +173,17 @@ def main():
             st.session_state["messages"] = []
             st.rerun()
 
-        st.caption(f"Modelo: `{LLM_MODEL}`\nEmbeddings: `{EMBEDDING_MODEL}`")
+        st.caption(
+            f"Base indexada: **{len(documents)} trechos**\n\n"
+            f"Modelo: `{LLM_MODEL}`\n\n"
+            f"Embeddings: `{EMBEDDING_MODEL}`"
+        )
 
     if not api_key:
         st.warning("Configure `GEMINI_API_KEY` nos Secrets do Streamlit Cloud, no arquivo `.env` ou na barra lateral para começar.")
         st.stop()
 
-    vectorstore = load_vectorstore(api_key)
-    qa_chain = build_qa_chain(vectorstore, api_key, k)
+    qa_chain = build_qa_chain(embeddings, documents, metadatas, api_key, k)
 
     if "messages" not in st.session_state:
         st.session_state["messages"] = []
