@@ -28,10 +28,11 @@ LLM_MODEL = "gemini-3.5-flash-lite"
 def get_api_key() -> Optional[str]:
     try:
         if "GEMINI_API_KEY" in st.secrets:
-            return st.secrets["GEMINI_API_KEY"]
+            return str(st.secrets["GEMINI_API_KEY"]).strip()
     except Exception:
         pass
-    return os.getenv("GEMINI_API_KEY")
+    key = os.getenv("GEMINI_API_KEY")
+    return key.strip() if key else None
 
 
 def make_genai_client(api_key: str) -> genai.Client:

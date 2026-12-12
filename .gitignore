@@ -1,5 +1,5 @@
 .env
-chroma_regras_futebol/
+/chroma_regras_futebol/
 __pycache__/
 *.pyc
 .streamlit/secrets.toml
